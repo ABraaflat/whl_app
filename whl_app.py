@@ -1,5 +1,5 @@
 """
-WHL Simulator, Pick'em & Betting Tracker  (whl_app.py)  ·  version 6
+WHL Simulator, Pick'em & Betting Tracker  (whl_app.py)  ·  version 7
 =====================================================================
 Simulates any Western Hockey League game thousands of times from how both
 teams have really played lately (the WHL's own game sheets), then turns the
@@ -14,6 +14,7 @@ simulations into:
   * live win probability, the rest of the season and the WHL playoffs
   * picks of the day, a what-if lab, travel & fatigue, scoring and title races,
     rivalries, and Beat the Bot (a pick'em game against the model, friends welcome)
+  * recaps of every finished game, with a replay on the rink
 
 Run it (in PowerShell, NOT the Python >>> prompt):
     python -m pip install -U streamlit plotly pandas numpy requests
@@ -2510,7 +2511,7 @@ def animation_html(res):
                 home_logo=logo_url(home, dark=True), away_logo=logo_url(away, dark=True),
                 home_logo_ice=logo_url(home), goalies=[res["goalies"][0]["Goalie"], res["goalies"][1]["Goalie"]],
                 wp=dict(t=[float(v) for v in res["winprob"]["t"]], home=[float(v) for v in res["winprob"]["home"]]))
-    jn = jersey_numbers()
+    jn = {**jersey_numbers(), **{str(k): str(v) for k, v in (res.get("jn") or {}).items()}}
     nums, lines_ = [], []
     for k in (0, 1):
         b = res["props"][k]
@@ -2777,7 +2778,7 @@ def goalie_name(prof, gid):
 # --------------------------------------------------------------------------
 # Prediction tracker (GitHub when set up in Secrets, otherwise a local CSV)
 # --------------------------------------------------------------------------
-MODEL_VERSION = "whl-v6-2026-11-18"
+MODEL_VERSION = "whl-v7-2026-12-09"
 TRACK_COLS = ["game_id", "date", "start_utc", "away", "home", "away_goalie", "home_goalie", "goalie_status",
               "p_home", "proj_away", "proj_home", "p_ot", "likely", "sims", "n_recent", "model", "source",
               "saved_at", "ml_away", "ml_home", "total_line", "over_price", "under_price", "p_over_line",
@@ -4545,7 +4546,14 @@ def game_card(g, live, sim, day_str):
         meta = f'<div class="meta">Couldn\'t simulate: {esc(sim["error"])}</div>'
     with st.container(border=True):
         st.markdown(f'<div class="gc">{badge}{rows}{bar}{meta}</div>', unsafe_allow_html=True)
-        if st.button("Open in Game Center ›", key=f"open_{g['id']}", width="stretch"):
+        if state in ("OFF", "FINAL"):
+            b1, b2 = st.columns(2)
+            if b1.button("📰 Read the recap", key=f"recap_{g['id']}", width="stretch", type="primary"):
+                open_recap(g["id"], day_str)
+            go_gc = b2.button("Game Center ›", key=f"open_{g['id']}", width="stretch")
+        else:
+            go_gc = st.button("Open in Game Center ›", key=f"open_{g['id']}", width="stretch")
+        if go_gc:
             open_game(h, a, dict(id=g["id"], date=day_str, start=g.get("startTimeUTC", ""), playoff=g.get("gameType") == 3))
             st.switch_page(PAGE["game"])
 
@@ -6737,6 +6745,865 @@ def page_rivalry():
 
 
 # ==========================================================================
+# PAGE: Recaps — a story for every finished game, built from the real game data
+# ==========================================================================
+RECAP_CSS = """<style>
+.rc-hero { border-radius: 16px; padding: 14px 16px 12px; margin: 4px 0 10px;
+           background: linear-gradient(135deg, var(--ca) 0%, rgba(20,30,54,.92) 38%, rgba(20,30,54,.92) 62%, var(--ch) 100%); }
+.rc-sc { display: flex; align-items: center; justify-content: center; gap: 14px; color: #fff; }
+.rc-sc img { width: 54px; height: 54px; filter: drop-shadow(0 2px 4px #0008); }
+.rc-sc .t { font-size: 1.05rem; font-weight: 800; text-align: center; line-height: 1.1; }
+.rc-sc .g { font-size: 2.5rem; font-weight: 900; font-variant-numeric: tabular-nums; min-width: 42px; text-align: center; }
+.rc-sc .g.lose { opacity: .55; }
+.rc-sc .mid { font-size: .78rem; font-weight: 800; letter-spacing: .6px; opacity: .85; text-align: center; }
+.rc-head { color: #fff; text-align: center; font-size: 1.32rem; font-weight: 900; margin: 8px 0 2px; line-height: 1.25; }
+.rc-sub { color: #fff; text-align: center; font-size: .8rem; opacity: .75; }
+.rc-story p { font-size: 1.0rem; line-height: 1.55; margin: 0 0 .6rem; }
+.rc-bars { margin: 4px 0 8px; }
+.rc-bar { display: grid; grid-template-columns: 52px 1fr 120px 1fr 52px; align-items: center; gap: 6px; margin: 5px 0; font-size: .86rem; }
+.rc-bar .v { font-weight: 800; font-variant-numeric: tabular-nums; }
+.rc-bar .v.r { text-align: right; }
+.rc-bar .l { text-align: center; opacity: .8; font-size: .78rem; }
+.rc-bar .tr { height: 8px; border-radius: 4px; background: rgba(128,128,128,.18); overflow: hidden; display: flex; }
+.rc-bar .tr.a { justify-content: flex-end; }
+.rc-star { border-radius: 14px; padding: 10px 12px; background: rgba(128,128,128,.09); text-align: center; height: 100%; }
+.rc-star .n { font-size: .95rem; font-weight: 800; color: #ffd84d; }
+.rc-star img { width: 64px; height: 64px; border-radius: 50%; background: rgba(128,128,128,.15); object-fit: cover; }
+.rc-star .p { font-weight: 800; margin-top: 4px; }
+.rc-star .s { font-size: .8rem; opacity: .75; }
+.rc-goal { display: flex; gap: 10px; align-items: center; padding: 6px 4px; border-bottom: 1px solid rgba(128,128,128,.15); }
+.rc-goal img { width: 26px; height: 26px; }
+.rc-goal .tm { font-size: .75rem; opacity: .7; min-width: 64px; font-variant-numeric: tabular-nums; }
+.rc-goal .w { flex: 1; } .rc-goal .w b { font-weight: 800; } .rc-goal .w .a { font-size: .8rem; opacity: .75; }
+.rc-goal .sc { font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rc-tag { display: inline-block; font-size: .66rem; font-weight: 800; padding: 0 6px; border-radius: 6px; margin-left: 4px;
+          background: rgba(255,176,32,.2); color: #ffb020; vertical-align: 1px; }
+.rc-tag.gw { background: rgba(0,210,106,.18); color: #00d26a; }
+@media (max-width: 640px) {
+  .rc-sc img { width: 40px; height: 40px; } .rc-sc .g { font-size: 2rem; } .rc-head { font-size: 1.08rem; }
+  .rc-bar { grid-template-columns: 40px 1fr 92px 1fr 40px; font-size: .8rem; }
+}
+</style>"""
+st.markdown(RECAP_CSS, unsafe_allow_html=True)
+
+PERIOD_WORD = {1: "first", 2: "second", 3: "third"}
+MULTI_NICK = ("Wheat Kings", "Oil Kings")
+
+
+def nick(t):
+    """Team nickname for writing ("Kraken", "Maple Leafs")."""
+    full = str(NAMES.get(t) or t)
+    for m in MULTI_NICK:
+        if full.endswith(m):
+            return m
+    return full.split()[-1] if " " in full else full
+
+
+def _nm(d):
+    return d.get("default", "") if isinstance(d, dict) else str(d or "")
+
+
+def _when(t, per):
+    """'7:12 of the second' style time (time elapsed in the period)."""
+    s = t - (per - 1) * 1200
+    if per >= 4:
+        return f"{s // 60}:{s % 60:02d} into overtime"
+    return f"at {s // 60}:{s % 60:02d} of the {PERIOD_WORD.get(per, 'third')}"
+
+
+def _strength(sit, own_home, per, playoff):
+    sit = str(sit or "1551").zfill(4)
+    try:
+        ag, a_sk, h_sk, hg = (int(c) for c in sit[:4])
+    except ValueError:
+        return "EV"
+    own, opp, opp_g = (h_sk, a_sk, ag) if own_home else (a_sk, h_sk, hg)
+    if opp_g == 0:
+        return "EN"
+    if own > opp:
+        return "PP"
+    if own < opp:
+        return "SH"
+    if per >= 4 and not playoff and own == 3:
+        return "3v3"
+    return "EV"
+
+
+def _poisson(lam, k=16):
+    p = [math.exp(-lam)]
+    for i in range(1, k):
+        p.append(p[-1] * lam / i)
+    return np.array(p)
+
+
+def _wp_at(t, hs, as_, lam_h, lam_a, playoff, p_ot):
+    """Home win chance from the real score with (3600 - t) seconds of regulation left."""
+    if t >= 3600:
+        return 1.0 if hs > as_ else 0.0 if as_ > hs else p_ot
+    rem = (3600 - t) / 3600
+    ph, pa = _poisson(lam_h * rem), _poisson(lam_a * rem)
+    joint = np.outer(ph, pa)
+    i, j = np.indices(joint.shape)
+    d = (hs + i) - (as_ + j)
+    return float(joint[d > 0].sum() + joint[d == 0].sum() * p_ot)
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def build_recap(gid):
+    """Everything the recap needs, built from the WHL game sheet (goals, penalties, lineups, goalies, three stars)."""
+    gs = game_sheet(int(gid))
+    if not gs:
+        return None
+    try:
+        g = game_index().get(int(gid))
+    except Exception:
+        g = None
+    meta = gs.get("meta") or {}
+    if g is None:
+        return None
+    home, away, hid, aid = g["home"], g["away"], str(g["home_id"]), str(g["away_id"])
+    periods = gs.get("periods") or {}
+    ot_len = int(_num((periods.get("4") or {}).get("length"), 300)) or 300
+
+    def gt(per, sec):
+        return (per - 1) * 1200 + sec if per <= 3 else 3600 + (per - 4) * ot_len + sec
+
+    def side(e):
+        h = str(e.get("home", ""))
+        if h in ("1", "0"):
+            return home if h == "1" else away
+        tid = str(e.get("team_id") or "")
+        return home if tid == hid else (away if tid == aid else None)
+
+    def pname(p):
+        if not isinstance(p, dict):
+            return ""
+        nm = f"{p.get('first_name') or ''} {p.get('last_name') or ''}".strip()
+        return nm or str(p.get("name") or "")
+
+    roster = {}
+
+    def add(p, team, pos=None):
+        if not isinstance(p, dict):
+            return None
+        pid = str(p.get("player_id") or p.get("id") or "")
+        if not pid or pid in ("0", "None"):
+            return None
+        r = roster.setdefault(pid, dict(name=pname(p) or f"#{pid}", num=str(p.get("jersey_number") or ""), pos="",
+                                        team=team, headshot=f"https://assets.leaguestat.com/whl/240x240/{pid}.jpg"))
+        if pname(p) and r["name"].startswith("#"):
+            r["name"] = pname(p)
+        if p.get("jersey_number") and not r["num"]:
+            r["num"] = str(p["jersey_number"])
+        if pos:
+            r["pos"] = pos
+        return pid
+
+    lines, gk = {}, {}
+    for team, key in ((home, "home_team_lineup"), (away, "visitor_team_lineup")):
+        lu = gs.get(key) or {}
+        for p in lu.get("players") or []:
+            pos = str(p.get("position_str") or p.get("position") or "F").upper()
+            pid = add(p, team, "D" if pos.startswith("D") else ("C" if pos.startswith("C") else pos[:2] or "F"))
+            if pid:
+                lines[pid] = dict(team=team, name=roster[pid]["name"], pos=roster[pid]["pos"],
+                                  G=int(_num(p.get("goals"))), A=int(_num(p.get("assists"))),
+                                  SOG=int(_num(p.get("shots_on") or p.get("shots"))), hits=int(_num(p.get("hits"))),
+                                  blk=int(_num(p.get("blocked_shots") or p.get("blocks"))),
+                                  pm=int(_num(p.get("plusminus") or p.get("plus_minus"))),
+                                  pim=int(_num(p.get("pim") or p.get("penalty_minutes"))), toi="",
+                                  fow=int(_num(p.get("faceoff_wins"))), foa=int(_num(p.get("faceoff_attempts"))))
+        for p in lu.get("goalies") or []:
+            pid = add(p, team, "G")
+            if pid:
+                sa_, ga_ = int(_num(p.get("shots_against"))), int(_num(p.get("goals_against")))
+                secs = _num(p.get("seconds"))
+                gk[pid] = dict(team=team, name=roster[pid]["name"], SA=sa_, GA=ga_,
+                               SV=int(_num(p.get("saves"), sa_ - ga_)), start=str(p.get("start")) == "1",
+                               toi=(f"{int(secs // 60)}:{int(secs % 60):02d}" if secs else str(p.get("time") or "")),
+                               dec=str(p.get("decision") or ""))
+
+    # goals (real times), with strength
+    goals, hs, as_ = [], 0, 0
+    for e in gs.get("goals") or []:
+        per = int(_num(e.get("period_id"), 0))
+        team = side(e)
+        if not per or not team:
+            continue
+        sec = int(_num(e.get("s"), _secs(e.get("time"))))
+        ids = [add(e.get(k), team) for k in ("goal_scorer", "assist1_player", "assist2_player")]
+        if team == home:
+            hs += 1
+        else:
+            as_ += 1
+        en = str(e.get("empty_net")) == "1"
+        strn = ("EN" if en else "PP" if str(e.get("power_play")) == "1" else
+                "SH" if str(e.get("short_handed")) == "1" or "SH" in str(e.get("goal_type") or "").upper() else
+                "3v3" if per >= 4 and not g.get("playoff") else "EV")
+        goals.append(dict(t=gt(per, sec), per=per, team=team, pid=ids[0], a1=ids[1], a2=ids[2], hs=hs, as_=as_,
+                          x=None, y=None, shot="", str=strn))
+    goals.sort(key=lambda x: x["t"])
+    hs = as_ = 0
+    for x in goals:                         # running score in time order
+        hs += x["team"] == home
+        as_ += x["team"] == away
+        x["hs"], x["as_"] = hs, as_
+    # penalties
+    pens = []
+    for e in gs.get("penalties") or []:
+        per = int(_num(e.get("period_id"), 0))
+        team = side(e)
+        if not per or not team:
+            continue
+        sec = int(_num(e.get("s"), _secs(e.get("time_off_formatted") or e.get("time"))))
+        mins = int(_num(e.get("minutes"), 2))
+        cls = str(e.get("penalty_class") or "").lower()
+        kind = "MIS" if ("misconduct" in cls or mins >= 10) else ("MAJ" if mins >= 5 else ("BEN" if "bench" in cls else "MIN"))
+        pid = add(e.get("player_penalized_info") or e.get("player_served_info"), team)
+        pens.append(dict(t=gt(per, sec), per=per, team=team, pid=pid, mins=mins, kind=kind,
+                         desc=str(e.get("lang_penalty_description") or e.get("offence") or e.get("penalty_description")
+                                  or "penalty").strip()))
+    pens.sort(key=lambda x: x["t"])
+
+    # shootout
+    so = []
+    sod = gs.get("shootout_details") or gs.get("shootoutDetails") or {}
+    if isinstance(sod, dict):
+        for key, team in (("visitor_shots", away), ("home_shots", home)):
+            for k, s_ in enumerate(sod.get(key) or []):
+                pid = add(s_.get("shooter") or s_.get("shooter_info") or s_, team)
+                so.append(dict(team=team, pid=pid, scored=str(s_.get("goal") or s_.get("isGoal")) in ("1", "True", "true"), k=k))
+        so.sort(key=lambda s_: (s_["k"], s_["team"] == home))
+
+    if goals or not g.get("hs"):
+        fh, fa = hs, as_                     # the game sheet's own goals, so the story always adds up
+    else:
+        fh, fa = int(g["hs"]), int(g["as_"])
+    outcome = g.get("end") if g.get("end") in ("OT", "SO") else (
+        "SO" if so or str(meta.get("shootout")) == "1" else "OT" if any(x["per"] >= 4 for x in goals) else "REG")
+    if outcome == "SO" and fh == fa:
+        sh_h = sum(s_["scored"] for s_ in so if s_["team"] == home)
+        sh_a = sum(s_["scored"] for s_ in so if s_["team"] == away)
+        fh, fa = (fh + 1, fa) if sh_h > sh_a else (fh, fa + 1)
+    winner, loser = (home, away) if fh > fa else (away, home)
+
+    # shots: game-sheet totals; the WHL doesn't publish shot times, so the replay spreads them through the game
+    def tot(d, k):
+        try:
+            return int(_num((d or {}).get(k)))
+        except Exception:
+            return 0
+    sog = {home: tot(gs.get("totalShots"), "home") or sum(v["SA"] for v in gk.values() if v["team"] == away),
+           away: tot(gs.get("totalShots"), "visitor") or sum(v["SA"] for v in gk.values() if v["team"] == home)}
+    shots = []
+    try:
+        slim = fetch_pbps([int(gid)])
+        if slim:
+            sg = slim[0]
+            for p in sg["plays"]:
+                if p[2] == "shot-on-goal" and p[3] in (sg["home_id"], sg["away_id"]):
+                    shots.append(dict(t=int(p[0]), team=home if p[3] == sg["home_id"] else away, pid=None))
+    except Exception:
+        pass
+    rng = np.random.default_rng(int(gid) % 100000)
+    for s_ in shots + goals:
+        if s_.get("x") is None:
+            s_["x"], s_["y"] = float(rng.uniform(48, 80)), float(rng.uniform(-24, 24))
+    # skaters credited with shots, for nicer replay labels
+    for team in (home, away):
+        pool = [pid for pid, v in lines.items() if v["team"] == team for _ in range(max(v["SOG"] - v["G"], 0))]
+        rng.shuffle(pool)
+        for s_, pid in zip([x for x in shots if x["team"] == team], pool):
+            s_["pid"] = pid
+
+    # by period, power plays, team stats
+    by_per = {home: Counter(), away: Counter()}
+    for x in goals:
+        by_per[x["team"]][min(x["per"], 4)] += 1
+    if outcome == "SO":
+        by_per[winner]["SO"] += 1
+    ppg = {t: sum(1 for x in goals if x["team"] == t and x["str"] == "PP") for t in (home, away)}
+    ppo = {t: sum(1 for pn in pens if pn["team"] != t and pn["kind"] in ("MIN", "MAJ", "BEN")) for t in (home, away)}
+    for key, cnt_key in (("powerPlayGoals", "ppg"), ("powerPlayCount", "ppo")):
+        d = gs.get(key)
+        if isinstance(d, dict) and d.get("home") not in (None, ""):
+            tgt = ppg if cnt_key == "ppg" else ppo
+            tgt[home], tgt[away] = int(_num(d.get("home"))), int(_num(d.get("visitor")))
+    fo = {t: (sum(v["fow"] for v in lines.values() if v["team"] == t), sum(v["foa"] for v in lines.values() if v["team"] == t))
+          for t in (home, away)}
+    fo_tot = max(fo[home][0] + fo[away][0], 1)
+    pim = {t: sum(pn["mins"] for pn in pens if pn["team"] == t) for t in (home, away)}
+    team_stats = [("Shots", sog[away], sog[home]), ("Power play", f"{ppg[away]}/{ppo[away]}", f"{ppg[home]}/{ppo[home]}"),
+                  ("Faceoffs %", round(100 * fo[away][0] / fo_tot) if fo_tot > 1 else 0,
+                   round(100 * fo[home][0] / fo_tot) if fo_tot > 1 else 0),
+                  ("Hits", sum(v["hits"] for v in lines.values() if v["team"] == away),
+                   sum(v["hits"] for v in lines.values() if v["team"] == home)),
+                  ("Blocked shots", sum(v["blk"] for v in lines.values() if v["team"] == away),
+                   sum(v["blk"] for v in lines.values() if v["team"] == home)),
+                  ("Penalty minutes", pim[away], pim[home])]
+    for v in lines.values():
+        v["P"] = v["G"] + v["A"]
+    for pid, v in lines.items():
+        v["num"], v["headshot"] = roster[pid]["num"], roster[pid]["headshot"]
+    for pid, v in gk.items():
+        v["num"], v["headshot"] = roster[pid]["num"], roster[pid]["headshot"]
+    starters = {}
+    for team in (home, away):
+        c = [(k, v) for k, v in gk.items() if v["team"] == team and (v["SA"] or v["start"])]
+        if c:
+            starters[team] = max(c, key=lambda kv: (kv[1]["start"], kv[1]["SA"]))[0]
+
+    # game-winning goal, lead changes, biggest deficit
+    for x in goals:
+        x["gw"] = False
+    gwg = None
+    if outcome != "SO":
+        lose_final = fa if winner == home else fh
+        for x in goals:
+            if x["team"] == winner and (x["hs"] if winner == home else x["as_"]) == lose_final + 1:
+                gwg = x
+                x["gw"] = True
+                break
+    lead_changes = ties = prev = max_def = 0
+    for x in goals:
+        lead = x["hs"] - x["as_"]
+        sign = (lead > 0) - (lead < 0)
+        if sign == 0:
+            ties += 1
+        elif prev and sign != prev:
+            lead_changes += 1
+        if sign:
+            prev = sign
+        wl = lead if winner == home else -lead
+        max_def = max(max_def, -wl)
+
+    # win probability through the real game
+    pred = None
+    try:
+        tr = load_tracker()
+        hit = tr[pd.to_numeric(tr["game_id"], errors="coerce") == int(gid)]
+        if len(hit):
+            pred = hit.iloc[-1].to_dict()
+    except Exception:
+        pass
+    lam_h = float(pred["proj_home"]) if pred and pd.notna(pred.get("proj_home")) else 3.3
+    lam_a = float(pred["proj_away"]) if pred and pd.notna(pred.get("proj_away")) else 3.1
+    p_ot = float(np.clip(lam_h / (lam_h + lam_a), 0.4, 0.6))
+    end = max([x["t"] for x in goals] + [3600])
+    tl = list(range(0, end + 1, 30))
+    gi, cur, wp = 0, (0, 0), []
+    for t in tl:
+        while gi < len(goals) and goals[gi]["t"] <= t:
+            cur = (goals[gi]["hs"], goals[gi]["as_"])
+            gi += 1
+        wp.append(_wp_at(t, cur[0], cur[1], lam_h, lam_a, False, p_ot))
+    wp[-1] = 1.0 if fh > fa else 0.0
+    swings = []
+    for x in goals:
+        before = (x["hs"] - (x["team"] == home), x["as_"] - (x["team"] == away))
+        p0 = _wp_at(x["t"], *before, lam_h, lam_a, False, p_ot)
+        p1 = _wp_at(x["t"], x["hs"], x["as_"], lam_h, lam_a, False, p_ot) if x["t"] < 3600 else (1.0 if x["hs"] > x["as_"] else 0.0)
+        swings.append((p1 - p0, x, p0, p1))
+    turning = max(swings, key=lambda s_: s_[0] if winner == home else -s_[0]) if swings else None
+
+    # three stars: the WHL's own picks when the game sheet has them, otherwise from the stat lines
+    stars = []
+    for s_ in (gs.get("mvps") or [])[:3]:
+        team = side(s_) or roster.get(str(s_.get("player_id")), {}).get("team", "")
+        pid = add(s_, team)
+        if not pid:
+            continue
+        v = lines.get(pid) or gk.get(pid) or {}
+        line = (f"{v.get('SV', '?')} saves" if pid in gk else f"{v.get('G', 0)} G · {v.get('A', 0)} A")
+        stars.append(dict(pid=pid, name=roster[pid]["name"], team=team, line=line, headshot=roster[pid]["headshot"]))
+    if not stars:
+        cand = []
+        for pid, v in lines.items():
+            sc = 3 * v["G"] + 2 * v["A"] + 0.15 * v["SOG"] + (1.5 if gwg and gwg["pid"] == pid else 0) + (0.5 if v["team"] == winner else 0)
+            cand.append((sc, pid, v["name"], v["team"], f"{v['G']} G · {v['A']} A · {v['SOG']} SOG", v["headshot"]))
+        for pid, v in gk.items():
+            if v["SA"] >= 10:
+                sc = 0.12 * v["SV"] - 1.0 * v["GA"] + (3 if v["GA"] == 0 else 0) + (1 if v["team"] == winner else 0)
+                cand.append((sc, pid, v["name"], v["team"], f"{v['SV']} saves on {v['SA']} shots", v["headshot"]))
+        for sc, pid, nm_, t, line, hs_ in sorted(cand, key=lambda c: -c[0])[:3]:
+            stars.append(dict(pid=pid, name=nm_, team=t, line=line, headshot=hs_))
+
+    venue = str(meta.get("venue_name") or meta.get("venue") or meta.get("location") or "")
+    return dict(gid=int(gid), home=home, away=away, fh=fh, fa=fa, outcome=outcome, playoff=False, winner=winner, loser=loser,
+                date=str(meta.get("date_played") or g.get("date", "")), venue=venue, goals=goals, pens=pens, shots=shots, so=so,
+                lines=lines, gk=gk, starters=starters, team_stats=team_stats, gwg=gwg, lead_changes=lead_changes, ties=ties,
+                max_def=max_def, by_per=by_per, ppg=ppg, ppo=ppo, sog=sog, pred=pred,
+                wp=dict(t=[t / 60 for t in tl], home=wp), turning=turning, stars=stars, end=end, roster=roster,
+                attendance=str(meta.get("attendance") or ""))
+
+
+def recap_headline(R):
+    W, L, ws, ls = R["winner"], R["loser"], max(R["fh"], R["fa"]), min(R["fh"], R["fa"])
+    wn, ln = nick(W), nick(L)
+    last = lambda n: str(n).split(" ")[-1]
+    hat = [v for v in R["lines"].values() if v["team"] == W and v["G"] >= 3]
+    gw = R["gk"].get(R["starters"].get(W), {})
+    pred = R["pred"]
+    p_w = None
+    if pred and pd.notna(pred.get("p_home")):
+        p_w = float(pred["p_home"]) if W == R["home"] else 1 - float(pred["p_home"])
+    if hat:
+        return f"{last(hat[0]['name'])}'s hat trick powers {wn} past {ln} {ws}–{ls}"
+    if ls == 0 and gw:
+        return f"{last(gw['name'])} stops all {gw['SV']}, {wn} blank {ln} {ws}–0"
+    if R["max_def"] >= 2:
+        how = " in overtime" if R["outcome"] == "OT" else " in a shootout" if R["outcome"] == "SO" else ""
+        return f"{wn} erase {R['max_def']}-goal deficit, rally past {ln}{how}"
+    if R["outcome"] == "SO":
+        return f"{wn} edge {ln} in a shootout"
+    if R["outcome"] == "OT" and R["gwg"]:
+        return f"{last(name_of(R, R['gwg']['pid']))} ends it in overtime as {wn} top {ln}"
+    g = R["gwg"]
+    if g and g["per"] == 3 and g["t"] >= 3300 and g["str"] != "EN":
+        return f"{last(name_of(R, g['pid']))}'s late goal lifts {wn} over {ln} {ws}–{ls}"
+    if ws - ls >= 4:
+        return f"{wn} rout {ln} {ws}–{ls}"
+    if p_w is not None and p_w < 0.4:
+        return f"{wn} upset {ln} {ws}–{ls}"
+    if ws - ls >= 3:
+        return f"{wn} cruise past {ln} {ws}–{ls}"
+    return f"{wn} beat {ln} {ws}–{ls}"
+
+
+def name_of(R, pid):
+    if pid in R["lines"]:
+        return R["lines"][pid]["name"]
+    if pid in R["gk"]:
+        return R["gk"][pid]["name"]
+    return R["roster"].get(pid, {}).get("name", "")
+
+
+def _plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def recap_story(R):
+    """A few paragraphs written from the game data."""
+    W, L, home, away = R["winner"], R["loser"], R["home"], R["away"]
+    ws, ls = max(R["fh"], R["fa"]), min(R["fh"], R["fa"])
+    wfull, lfull = NAMES.get(W, W), NAMES.get(L, L)
+    how = " in overtime" if R["outcome"] == "OT" else " in a shootout" if R["outcome"] == "SO" else ""
+    try:
+        day = pd.Timestamp(R["date"]).strftime("%A")
+        when = f" on {day}"
+    except Exception:
+        when = ""
+    where = f" at {R['venue']}" if R["venue"] else ""
+    if R.get("attendance") and str(R["attendance"]).strip("0"):
+        where += f" in front of {int(_num(R['attendance'])):,} fans"
+    paras = []
+    top = sorted([v for v in R["lines"].values() if v["team"] == W], key=lambda v: (-v["P"], -v["G"], -v["SOG"]))
+    gw = R["gk"].get(R["starters"].get(W), {})
+    lead = f"The {wfull} beat the {lfull} {ws}–{ls}{how}{when}{where}."
+    bits = []
+    if top and top[0]["P"] >= 2:
+        t0 = top[0]
+        parts = [x for x in (_plural(t0["G"], "goal") if t0["G"] else "", _plural(t0["A"], "assist") if t0["A"] else "") if x]
+        bits.append(f"{t0['name']} led the way with {' and '.join(parts)}")
+        if len(top) > 1 and top[1]["P"] >= 2:
+            bits[-1] += f", and {top[1]['name']} added {_plural(top[1]['P'], 'point')}"
+    if gw:
+        bits.append(f"{gw['name']} made {gw['SV']} saves" + (" for the shutout" if ls == 0 else ""))
+    paras.append(lead + (" " + "; ".join(bits) + "." if bits else ""))
+
+    g = R["goals"]
+    story = []
+    if g:
+        f0 = g[0]
+        tag = {"PP": " on the power play", "SH": " shorthanded", "EN": " into an empty net"}.get(f0["str"], "")
+        story.append(f"{name_of(R, f0['pid'])} opened the scoring for the {nick(f0['team'])} {_when(f0['t'], f0['per'])}{tag}.")
+        after = []
+        for per, word in ((1, "one"), (2, "two")):
+            h_ = sum(1 for x in g if x["per"] <= per and x["team"] == home)
+            a_ = sum(1 for x in g if x["per"] <= per and x["team"] == away)
+            after.append(f"{away} {a_}–{h_} {home} after {word}")
+        story.append("It was " + " and ".join(after) + ".")
+        if R["max_def"] >= 2:
+            story.append(f"The {nick(W)} were down by {R['max_def']} at one point before coming all the way back.")
+        elif R["lead_changes"] >= 2:
+            story.append(f"The lead changed hands {R['lead_changes']} times.")
+        elif R["ties"] >= 2:
+            story.append(f"The game was tied {R['ties']} times.")
+    else:
+        story.append("Neither team scored through 60 minutes" + (" or overtime." if R["outcome"] == "SO" else "."))
+    if story:
+        paras.append(" ".join(story))
+
+    dec = []
+    gwg = R["gwg"]
+    if gwg:
+        ast = [name_of(R, a) for a in (gwg["a1"], gwg["a2"]) if a]
+        tag = {"PP": " on the power play", "SH": " while shorthanded", "EN": " into an empty net"}.get(gwg["str"], "")
+        dec.append(f"{'The overtime winner' if gwg['per'] >= 4 else 'The game-winner'} came from {name_of(R, gwg['pid'])} "
+                   f"{_when(gwg['t'], gwg['per'])}{tag}" + (f" (from {' and '.join(ast)})" if ast else " (unassisted)") + ".")
+    if R["outcome"] == "SO":
+        sw = [s for s in R["so"] if s["team"] == W and s["scored"]]
+        if sw:
+            dec.append(f"{name_of(R, sw[-1]['pid'])} scored the deciding goal in the shootout.")
+        else:
+            dec.append(f"The {nick(W)} won the shootout.")
+    tp = R["turning"]
+    if tp and abs(tp[0]) >= 0.12 and not tp[1]["gw"]:
+        g_ = tp[1]
+        team_p0 = tp[2] if g_["team"] == home else 1 - tp[2]
+        team_p1 = tp[3] if g_["team"] == home else 1 - tp[3]
+        dec.append(f"The biggest swing was {name_of(R, g_['pid'])}'s goal {_when(g_['t'], g_['per'])}, which moved the "
+                   f"{nick(g_['team'])}' win chance from {100 * team_p0:.0f}% to {100 * team_p1:.0f}%.")
+    if dec:
+        paras.append(" ".join(dec))
+
+    nums = []
+    sw_, sl_ = R["sog"][W], R["sog"][L]
+    if sw_ > sl_:
+        nums.append(f"The {nick(W)} outshot the {nick(L)} {sw_}–{sl_}")
+    elif sw_ < sl_:
+        nums.append(f"The {nick(W)} won despite being outshot {sl_}–{sw_}")
+    else:
+        nums.append(f"Shots were even at {sw_} apiece")
+    pp = []
+    for t in (W, L):
+        if R["ppo"][t]:
+            pp.append(f"the {nick(t)} went {R['ppg'][t]}-for-{R['ppo'][t]} on the power play")
+    nums_txt = nums[0] + "."
+    if pp:
+        nums_txt += " On the power play, " + " and ".join(pp).replace(" on the power play", "") + "."
+    gl = R["gk"].get(R["starters"].get(L), {})
+    if gl:
+        nums_txt += f" {gl['name']} stopped {gl['SV']} of {gl['SA']} for the {nick(L)}."
+    paras.append(nums_txt)
+
+    pred = R["pred"]
+    if pred and pd.notna(pred.get("p_home")):
+        pw = float(pred["p_home"]) if W == home else 1 - float(pred["p_home"])
+        proj = f"{float(pred['proj_away']):.1f}–{float(pred['proj_home']):.1f}" if pd.notna(pred.get("proj_away")) else ""
+        verdict = ("The model saw it coming" if pw >= 0.5 else "By the model's numbers this was an upset")
+        paras.append(f"🤖 {verdict}: it gave the {nick(W)} a {100 * pw:.0f}% chance before puck drop"
+                     + (f" and projected {away} {proj} {home}." if proj else "."))
+    try:
+        rw, rl = STN.loc[W], STN.loc[L]
+        paras.append(f"The {nick(W)} are now {rw.w}-{rw.l}-{rw.otl} ({rw.pts} pts); the {nick(L)} are {rl.w}-{rl.l}-{rl.otl} ({rl.pts} pts).")
+    except Exception:
+        pass
+    return paras
+
+
+def real_res(R):
+    """The real game in the same shape as a simulated one, so the rink animation and flow chart can replay it."""
+    home, away = R["home"], R["away"]
+    names, idx = [[], []], {}
+    for pid, v in list(R["lines"].items()) + list(R["gk"].items()):
+        k = 0 if v["team"] == home else 1
+        idx[pid] = (k, len(names[k]))
+        names[k].append(v["name"])
+    for pid, r in R["roster"].items():
+        if pid not in idx:
+            k = 0 if r["team"] == home else 1
+            idx[pid] = (k, len(names[k]))
+            names[k].append(r["name"])
+    first = [0, 0]
+    for k_ in (0, 1):
+        first[k_] = next((idx[p][1] for p, v in R["lines"].items() if idx.get(p, (9,))[0] == k_), 0)
+    ix = lambda pid, team=0: idx[pid][1] if pid in idx else first[team]
+    ev = []
+    hs = as_ = 0
+    timeline = sorted([("shot", s) for s in R["shots"]] + [("goal", g) for g in R["goals"]] +
+                      [("pen", p) for p in R["pens"] if p["kind"] in ("MIN", "MAJ", "DBL", "BEN")], key=lambda e: e[1]["t"])
+    for kind, e in timeline:
+        team = 0 if e["team"] == home else 1
+        if kind == "goal":
+            hs, as_ = e["hs"], e["as_"]
+            ev.append((0, int(e["t"]), team, "goal", ix(e["pid"]), ix(e["a1"]) if e["a1"] else -1, ix(e["a2"]) if e["a2"] else -1,
+                       float(e["x"]), float(e["y"]), hs, as_, e["str"]))
+        elif kind == "shot":
+            ev.append((0, int(e["t"]), team, "shot", ix(e["pid"], team), -1, -1, float(e["x"]), float(e["y"]), hs, as_, "EV"))
+        else:
+            ev.append((0, int(e["t"]), team, "pen", ix(e["pid"]), -1, -1, 0.0, 0.0, hs, as_, "EV"))
+    if R["outcome"] == "SO":
+        ev.append((0, 3900, 0 if R["winner"] == home else 1, "so", -1, -1, -1, 0.0, 0.0, R["fh"], R["fa"], "SO"))
+    ev.sort(key=lambda e: (e[1], e[3] != "pen"))
+    gname = lambda t: R["gk"].get(R["starters"].get(t), {}).get("name", "")
+    inv = [{}, {}]
+    for pid, (k_, i_) in idx.items():
+        inv[k_][i_] = pid
+    props = []
+    for k_, t in ((0, home), (1, away)):
+        ids = [inv[k_].get(i_, "") for i_ in range(len(names[k_]))]
+        props.append(dict(ids=ids, names=names[k_], goalie_id=R["starters"].get(t),
+                          pos=["D" if R["roster"].get(p, {}).get("pos") == "D" else ("G" if p in R["gk"] else "F") for p in ids]))
+    return dict(home=home, away=away, playoff=R["playoff"], props=props,
+                featured=dict(events=ev, final=(R["fh"], R["fa"]), ot=R["outcome"] == "OT", so=R["outcome"] == "SO", names=names),
+                goalies=[{"Goalie": gname(home)}, {"Goalie": gname(away)}], winprob=R["wp"])
+
+
+def _el(t):
+    """Elapsed time in the period, the way recaps and scoresheets write it (1st 13:56)."""
+    per = t // 1200 + 1
+    s = t - (per - 1) * 1200
+    lab = {1: "1st", 2: "2nd", 3: "3rd"}.get(per, "OT" if per == 4 else f"{per - 3}OT")
+    return f"{lab} {s // 60}:{s % 60:02d}"
+
+
+def _hs(url, team):
+    return url or logo_url(team, LOGO_DARK)
+
+
+def recap_hero(R):
+    home, away = R["home"], R["away"]
+    ch, ca = team_colors(home, away)
+    tag = "FINAL" + ("" if R["outcome"] == "REG" else f" / {R['outcome']}")
+    try:
+        when = pd.Timestamp(R["date"]).strftime("%a %b %d, %Y")
+    except Exception:
+        when = R["date"]
+    st.markdown(
+        f'<div class="rc-hero" style="--ch:{ch};--ca:{ca}"><div class="rc-sc">'
+        f'<div class="t"><img src="{logo_url(away, True)}"><br>{away}</div>'
+        f'<div class="g{" lose" if R["fa"] < R["fh"] else ""}">{R["fa"]}</div><div class="mid">{tag}</div>'
+        f'<div class="g{" lose" if R["fh"] < R["fa"] else ""}">{R["fh"]}</div>'
+        f'<div class="t"><img src="{logo_url(home, True)}"><br>{home}</div></div>'
+        f'<div class="rc-head">{esc(recap_headline(R))}</div>'
+        f'<div class="rc-sub">{esc(when)}{" · " + esc(R["venue"]) if R["venue"] else ""}</div></div>',
+        unsafe_allow_html=True)
+
+
+def stat_bars(R):
+    home, away = R["home"], R["away"]
+    ch, ca = team_colors(home, away)
+    rows = []
+    for label, a, h in R["team_stats"]:
+        try:
+            av, hv = (float(str(x).split("/")[0]) for x in (a, h))
+        except (TypeError, ValueError):
+            continue
+        if av + hv == 0 and label not in ("Shots", "Penalty minutes"):
+            continue                       # not tracked for this game
+        tot = max(av + hv, 1e-9)
+        rows.append(f'<div class="rc-bar"><span class="v">{esc(a)}</span>'
+                    f'<span class="tr a"><span style="width:{100 * av / tot:.0f}%;background:{ca}"></span></span>'
+                    f'<span class="l">{esc(label)}</span>'
+                    f'<span class="tr"><span style="width:{100 * hv / tot:.0f}%;background:{ch}"></span></span>'
+                    f'<span class="v r">{esc(h)}</span></div>')
+    st.markdown(f'<div class="rc-bars"><div class="rc-bar"><b>{away}</b><span></span><span></span><span></span>'
+                f'<b style="text-align:right">{home}</b></div>{"".join(rows)}</div>', unsafe_allow_html=True)
+
+
+def show_recap(gid):
+    R = build_recap(gid)
+    if R is None:
+        st.warning("The play-by-play for this game isn't available yet. Try again in a few minutes.")
+        return
+    home, away = R["home"], R["away"]
+    recap_hero(R)
+    st.markdown('<div class="rc-story">' + "".join(f"<p>{esc(p)}</p>" for p in recap_story(R)) + "</div>",
+                unsafe_allow_html=True)
+    wkey = f"rc_watch_{gid}"
+    if st.button("🎬 Hide the replay" if ss.get(wkey) else "🎬 Watch this game on the rink", key=f"rc_wbtn_{gid}",
+                 type="primary", width="stretch"):
+        ss[wkey] = not ss.get(wkey)
+        st.rerun()
+    if ss.get(wkey):
+        st.caption("Every real goal and penalty from this game at its real time, with jersey numbers. The WHL doesn't "
+                   "publish when each shot happened, so the real shot totals are spread through the game. "
+                   "Goal ⏩ jumps to the next goal.")
+        if hasattr(st, "iframe"):
+            st.iframe(animation_html(real_res(R)), height="content")
+        else:
+            components.html(animation_html(real_res(R)), height=900, scrolling=False)
+    stat_bars(R)
+    t_sc, t_pl, t_fl, t_md, t_bet = st.tabs(["📋 Scoring", "⭐ Players", "📈 Game flow", "🤖 Model vs reality", "💰 Your bets"])
+    with t_sc:
+        cols = [str(p) for p in (1, 2, 3)] + (["OT"] if R["outcome"] in ("OT", "SO") or R["by_per"][home][4] + R["by_per"][away][4] else []) \
+            + (["SO"] if R["outcome"] == "SO" else [])
+        rows = []
+        for t in (away, home):
+            r = {"Team": t}
+            for c in cols:
+                r[c] = R["by_per"][t]["SO" if c == "SO" else (4 if c == "OT" else int(c))]
+            r["Final"] = R["fa"] if t == away else R["fh"]
+            r["Shots"] = R["sog"][t]
+            rows.append(r)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.markdown("**🚨 Goals**")
+        if not R["goals"]:
+            st.caption("No goals in regulation or overtime.")
+        html = []
+        for g in R["goals"]:
+            ast = [name_of(R, a) for a in (g["a1"], g["a2"]) if a]
+            tags = ("" if g["str"] in ("EV", "3v3") else f'<span class="rc-tag">{g["str"]}</span>') + \
+                   ('<span class="rc-tag gw">GWG</span>' if g["gw"] else "")
+            num = R["roster"].get(g["pid"], {}).get("num", "")
+            html.append(f'<div class="rc-goal"><span class="tm">{esc(_el(g["t"]))}</span><img src="{logo_url(g["team"], LOGO_DARK)}">'
+                        f'<span class="w"><b>{"#" + str(num) + " " if num else ""}{esc(name_of(R, g["pid"]))}</b>{tags}'
+                        f'<br><span class="a">{esc(", ".join(ast) or "Unassisted")}{" · " + esc(g["shot"]) + " shot" if g["shot"] else ""}</span></span>'
+                        f'<span class="sc">{away} {g["as_"]}–{g["hs"]} {home}</span></div>')
+        if R["outcome"] == "SO":
+            so_txt = " · ".join(f"{s['team']} {name_of(R, s['pid']).split(' ')[-1]} {'✅' if s['scored'] else '❌'}" for s in R["so"])
+            html.append(f'<div class="rc-goal"><span class="tm">Shootout</span><span class="w"><b>{esc(R["winner"])} win the shootout</b>'
+                        f'<br><span class="a">{esc(so_txt)}</span></span></div>')
+        st.markdown("".join(html), unsafe_allow_html=True)
+        if R["pens"]:
+            with st.expander(f"⛔ Penalties ({len(R['pens'])})"):
+                st.dataframe(pd.DataFrame([{"Time": _el(p["t"]), "Team": p["team"], "Player": name_of(R, p["pid"]),
+                                            "Penalty": p["desc"].capitalize(), "Min": p["mins"]} for p in R["pens"]]),
+                             hide_index=True, width="stretch")
+    with t_pl:
+        st.markdown("**⭐ Three stars**")
+        cols = st.columns(3)
+        for k, (c, s_) in enumerate(zip(cols, R["stars"])):
+            c.markdown(f'<div class="rc-star"><div class="n">⭐ {["1st", "2nd", "3rd"][k]} star</div><img src="{_hs(s_["headshot"], s_["team"])}" alt="">'
+                       f'<div class="p">{esc(s_["name"])}</div><div class="s">{esc(s_["team"])} · {esc(s_["line"])}</div></div>',
+                       unsafe_allow_html=True)
+        st.markdown("**🥅 Goalies**")
+        st.dataframe(pd.DataFrame([{"Goalie": v["name"], "Team": v["team"], "Saves": v["SV"], "Shots": v["SA"],
+                                    "Save %": (v["SV"] / v["SA"]) if v["SA"] else None, "GA": v["GA"], "TOI": v["toi"],
+                                    "Decision": v["dec"]} for v in R["gk"].values() if v["SA"] or v["toi"] not in ("", "00:00")]),
+                     hide_index=True, width="stretch", column_config={"Save %": st.column_config.NumberColumn(format="%.3f")})
+        for t in (away, home):
+            st.markdown(f"**{_label(t)}**")
+            df = pd.DataFrame([dict(Player=v["name"], Pos=v["pos"], G=v["G"], A=v["A"], P=v["P"], SOG=v["SOG"], Hits=v["hits"],
+                                    Blocks=v["blk"], PIM=v["pim"], **{"+/-": v["pm"]}, TOI=v["toi"])
+                               for v in R["lines"].values() if v["team"] == t])
+            if len(df):
+                st.dataframe(df.sort_values(["P", "G", "SOG"], ascending=False), hide_index=True, width="stretch")
+    with t_fl:
+        rr = real_res(R)
+        fig = winprob_figure(rr)
+        tp = R["turning"]
+        if tp:
+            g_ = tp[1]
+            fig.add_annotation(x=g_["t"] / 60, y=100 * (tp[3] if g_["team"] == home else 1 - tp[3]),
+                               text="Biggest swing", showarrow=True, arrowhead=2, ay=-36, font=dict(size=12))
+        st.markdown("**Win probability through the real game**")
+        chart(fig, f"rc_wp_{gid}")
+        st.caption("Win chances are worked out from the real score and time left, starting from the model's "
+                   "pre-game scoring projection (or league averages if the game wasn't simulated). Shot times in the "
+                   "chart below are spread through the game, since the WHL only publishes shot totals.")
+        st.markdown("**Shots, goals and power plays**")
+        chart(flow_figure(rr), f"rc_flow_{gid}")
+    with t_md:
+        pred = R["pred"]
+        if not pred or pd.isna(pred.get("p_home")):
+            st.info("This game wasn't simulated and saved before puck drop, so there's no prediction to compare. "
+                    "The daily robot saves every game automatically.")
+        else:
+            ph = float(pred["p_home"])
+            pick = home if ph >= 0.5 else away
+            right = pick == R["winner"]
+            tot = R["fh"] + R["fa"]
+            proj_tot = float(pred["proj_home"]) + float(pred["proj_away"])
+            kpis([("Model's pick", f"{pick} {'✅' if right else '❌'}", f"{100 * max(ph, 1 - ph):.0f}% to win", "up" if right else "down"),
+                  ("Projected score", f"{float(pred['proj_away']):.1f} – {float(pred['proj_home']):.1f}", f"real {R['fa']} – {R['fh']}"),
+                  ("Most likely score", str(pred.get("likely") or "–"), f"{away} – {home}"),
+                  ("Total goals", f"{tot}", f"projected {proj_tot:.1f}"),
+                  ("Went to OT/SO", "Yes" if R["outcome"] != "REG" else "No",
+                   f"model said {100 * float(pred['p_ot']):.0f}%" if pd.notna(pred.get("p_ot")) else "")])
+            if pd.notna(pred.get("total_line")) and pd.notna(pred.get("p_over_line")):
+                line = float(pred["total_line"])
+                side = "Over" if float(pred["p_over_line"]) >= 0.5 else "Under"
+                hit_ = (tot > line) if side == "Over" else (tot < line)
+                st.markdown(f"Total: the model leaned **{side} {line:g}** "
+                            f"({100 * max(float(pred['p_over_line']), float(pred['p_under_line'])):.0f}%) — "
+                            f"{'✅ hit' if hit_ else ('➖ push' if tot == line else '❌ missed')} with {tot} goals.")
+        try:
+            pt = load_store("players")
+            pp_ = pt[pd.to_numeric(pt["game_id"], errors="coerce") == gid]
+        except Exception:
+            pp_ = pd.DataFrame()
+        if len(pp_):
+            st.markdown("**⛸️ Player predictions vs what happened**")
+            rows = []
+            for _, r in pp_.iterrows():
+                try:
+                    pid = str(int(float(r["player_id"])))
+                except (TypeError, ValueError):
+                    continue
+                v = R["lines"].get(pid)
+                if v is None or pd.isna(r.get("p_goal")):
+                    continue
+                rows.append({"Player": r["player"], "Team": r["team"], "Goal chance": 100 * float(r["p_goal"]),
+                             "Scored": "🚨" if v["G"] else "", "Proj pts": float(r["proj_pts"]), "Pts": v["P"],
+                             "Proj SOG": float(r["proj_sog"]), "SOG": v["SOG"]})
+            if rows:
+                dfp = pd.DataFrame(rows)
+                hits = dfp[(dfp["Scored"] != "") & (dfp["Goal chance"] >= 25)]
+                surprise = dfp[(dfp["Scored"] != "") & (dfp["Goal chance"] < 15)]
+                fmt = lambda d: ", ".join(f"{r['Player']} ({r['Goal chance']:.0f}%)" for _, r in d.iterrows())
+                if len(hits):
+                    st.markdown(f"✅ **Called it:** {fmt(hits)}")
+                if len(surprise):
+                    st.markdown(f"😮 **Surprise scorers:** {fmt(surprise)}")
+                st.dataframe(dfp.sort_values("Goal chance", ascending=False), hide_index=True, width="stretch", height=380,
+                             column_config={"Goal chance": st.column_config.ProgressColumn(format="%.0f%%", min_value=0, max_value=100),
+                                            "Proj pts": st.column_config.NumberColumn(format="%.2f"),
+                                            "Proj SOG": st.column_config.NumberColumn(format="%.1f")})
+    with t_bet:
+        try:
+            bets = load_store("bets")
+            mine = bets[pd.to_numeric(bets["game_id"], errors="coerce") == gid]
+        except Exception:
+            mine = pd.DataFrame()
+        if not len(mine):
+            st.info("You didn't log any bets on this game.")
+        else:
+            prof = pd.to_numeric(mine["profit"], errors="coerce").fillna(0).sum()
+            won = int((mine["status"] == "Won").sum())
+            kpis([("Bets", str(len(mine)), f"{won} won"), ("Profit", money(prof), "on this game", "up" if prof > 0 else "down" if prof < 0 else "")])
+            st.dataframe(pd.DataFrame({"Bet": [bet_label(r) for _, r in mine.iterrows()], "Odds": mine["odds"],
+                                       "Stake": mine["stake"], "Result": mine["status"], "Profit": mine["profit"]}),
+                         hide_index=True, width="stretch",
+                         column_config={"Stake": st.column_config.NumberColumn(format="$%.2f"),
+                                        "Profit": st.column_config.NumberColumn(format="$%.2f")})
+
+
+def finals_on(day_str):
+    return [g for g in scoreboard(day_str) if g.get("gameState") in ("OFF", "FINAL")]
+
+
+def page_recaps():
+    top = st.columns([3, 2], vertical_alignment="bottom")
+    top[0].markdown("## 📰 Recaps")
+    qp = st.query_params
+    if "recap_day" not in ss:
+        try:
+            ss["recap_day"] = dt.date.fromisoformat(qp.get("day", ""))
+        except ValueError:
+            d = local_today()
+            ss["recap_day"] = d if finals_on(d.isoformat()) else d - dt.timedelta(days=1)
+        if str(qp.get("game", "")).isdigit():
+            ss["recap_gid"] = int(qp["game"])
+    day = top[1].date_input("Date", key="recap_day", label_visibility="collapsed")
+    day_str = day.isoformat()
+    games = finals_on(day_str)
+    if not games:
+        st.info(f"No finished WHL games on {day:%A, %B %d} yet. Recaps show up as soon as a game ends.")
+        return
+    labels = {g["id"]: f"{g['awayTeam']['abbrev']} {g['awayTeam'].get('score', '')} – {g['homeTeam'].get('score', '')} "
+                       f"{g['homeTeam']['abbrev']}" + ("" if ((g.get('gameOutcome') or {}).get('lastPeriodType', 'REG') == 'REG')
+                                                        else f" ({(g.get('gameOutcome') or {}).get('lastPeriodType')})")
+              for g in games}
+    want = ss.pop("recap_gid", None)
+    if want in labels:
+        ss["_rc_pick"] = want
+    if ss.get("_rc_pick") not in labels:
+        ss["_rc_pick"] = games[0]["id"]
+    st.pills("Game", list(labels), format_func=lambda i: labels[i], key="_rc_pick", label_visibility="collapsed")
+    gid = ss.get("_rc_pick") or games[0]["id"]
+    st.query_params.update(day=day_str, game=str(gid))      # the page address is a shareable link to this recap
+    with st.spinner("Writing the recap…"):
+        show_recap(int(gid))
+
+
+def open_recap(gid, day_str):
+    ss["recap_gid"] = gid
+    ss["recap_day"] = dt.date.fromisoformat(day_str)
+    st.switch_page(PAGE["recaps"])
+
+# ==========================================================================
 # Daily auto-save (run by the GitHub robot: WHL_AUTOSAVE=1 python whl_app.py)
 # ==========================================================================
 def autosave():
@@ -6788,6 +7655,7 @@ if os.environ.get("WHL_AUTOSAVE"):
 _pages = [st.Page(page_today, title="Games", icon="📅", url_path="games", default=True),
           st.Page(page_game, title="Game Center", icon="🏒", url_path="game"),
           st.Page(page_pickem, title="Beat the Bot", icon="🎮", url_path="pickem"),
+          st.Page(page_recaps, title="Recaps", icon="📰", url_path="recaps"),
           st.Page(page_players, title="Players", icon="⛸️", url_path="players"),
           st.Page(page_bets, title="My Bets", icon="💰", url_path="bets"),
           st.Page(page_tracker, title="Tracker", icon="📈", url_path="tracker"),
