@@ -1,5 +1,5 @@
 """
-WHL Simulator, Pick'em & Betting Tracker  (whl_app.py)  ·  version 8
+WHL Simulator, Pick'em & Betting Tracker  (whl_app.py)  ·  version 9
 =====================================================================
 Simulates any Western Hockey League game thousands of times from how both
 teams have really played lately (the WHL's own game sheets), then turns the
@@ -17,6 +17,7 @@ simulations into:
   * previews of every upcoming game and long recaps of every finished one (why they won,
     period by period, betting recap, goal replays, share picture), plus night and week
     wrap-ups, with your teams first
+  * My Team and Player pages, the playoff picture (magic numbers), and strength of schedule
 
 Run it (in PowerShell, NOT the Python >>> prompt):
     python -m pip install -U streamlit plotly pandas numpy requests
@@ -2782,7 +2783,7 @@ def goalie_name(prof, gid):
 # --------------------------------------------------------------------------
 # Prediction tracker (GitHub when set up in Secrets, otherwise a local CSV)
 # --------------------------------------------------------------------------
-MODEL_VERSION = "whl-v8-2026-12-11"
+MODEL_VERSION = "whl-v9-2026-12-13"
 TRACK_COLS = ["game_id", "date", "start_utc", "away", "home", "away_goalie", "home_goalie", "goalie_status",
               "p_home", "proj_away", "proj_home", "p_ot", "likely", "sims", "n_recent", "model", "source",
               "saved_at", "ml_away", "ml_home", "total_line", "over_price", "under_price", "p_over_line",
@@ -8694,6 +8695,677 @@ def open_recap(gid, day_str):
 
 
 # ==========================================================================
+# PAGES: My Team, Player pages, Playoff picture, Strength of schedule
+# ==========================================================================
+TEAMPG_CSS = """<style>
+.mt-hero { border-radius: 16px; padding: 14px 18px; margin: 4px 0 10px; color: #fff; display: flex; gap: 16px; align-items: center;
+           background: linear-gradient(120deg, var(--c1) 0%, rgba(20,30,54,.94) 60%, var(--c2) 140%); }
+.mt-hero img.lg { width: 84px; height: 84px; filter: drop-shadow(0 2px 5px #0009); }
+.mt-hero img.hs { width: 96px; height: 96px; border-radius: 50%; object-fit: cover; background: rgba(255,255,255,.12); }
+.mt-hero .n { font-size: 1.5rem; font-weight: 900; line-height: 1.1; }
+.mt-hero .s { font-size: .86rem; opacity: .85; margin-top: 3px; }
+.mt-hero .nx { font-size: .82rem; margin-top: 6px; background: rgba(0,0,0,.25); display: inline-block; padding: 3px 9px; border-radius: 8px; }
+.po-tag { display: inline-block; font-size: .68rem; font-weight: 800; padding: 1px 7px; border-radius: 6px; }
+.po-tag.c { background: rgba(0,210,106,.2); color: #00d26a; } .po-tag.i { background: rgba(79,195,255,.18); color: #4fc3ff; }
+.po-tag.b { background: rgba(255,176,32,.2); color: #ffb020; } .po-tag.o { background: rgba(229,72,77,.18); color: #ff5c7a; }
+.po-m { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 12px; background: rgba(128,128,128,.08); margin-bottom: 5px; }
+.po-m img { width: 26px; height: 26px; } .po-m .sd { font-size: .72rem; opacity: .7; min-width: 18px; text-align: center; }
+.po-m .t { font-weight: 800; } .po-m .v { margin: 0 auto; font-size: .75rem; opacity: .7; } .po-m .r { font-size: .75rem; opacity: .75; }
+@media (max-width: 640px) { .mt-hero img.lg { width: 60px; height: 60px; } .mt-hero img.hs { width: 70px; height: 70px; }
+  .mt-hero .n { font-size: 1.2rem; } }
+</style>"""
+st.markdown(TEAMPG_CSS, unsafe_allow_html=True)
+
+SEASON_GAMES = 68
+
+
+def team_sched(team):
+    """This season's games for one team, in date order."""
+    try:
+        return [g for g in season_schedule(season_id()) if team in (g["home"], g["away"])]
+    except Exception:
+        return []
+
+
+def odds_now(team):
+    """Latest saved playoff / championship odds for a team: (playoffs %, champion %, date) or None."""
+    try:
+        h = load_store("odds_history")
+        h = h[h["team"] == team]
+        if not len(h):
+            return None
+        r = h.sort_values("date").iloc[-1]
+        return float(r["playoffs"]), float(r["champ"]), str(r["date"])
+    except Exception:
+        return None
+
+
+def result_txt(g, team):
+    home = g["home"] == team
+    gf, ga = (g["hs"], g["as_"]) if home else (g["as_"], g["hs"])
+    return f"{'W' if gf > ga else ('OTL' if g['end'] != 'REG' else 'L')} {gf}-{ga}" + ("" if g["end"] == "REG" else f" {g['end']}")
+
+
+def team_rating():
+    """0-1 strength from points % and goal share (for strength of schedule)."""
+    out = {}
+    for t in TEAMS:
+        try:
+            r = STN.loc[t]
+            ptsp = r.pts / max(2 * r.gp, 1) if r.gp else 0.5
+            gsh = r.gf / max(r.gf + r.ga, 1) if r.gp else 0.5
+            out[t] = 0.5 * ptsp + 0.5 * gsh
+        except Exception:
+            out[t] = 0.5
+    return out
+
+
+def open_player(pid):
+    ss["pl_goto"] = str(pid)
+    st.switch_page(PAGE["player"])
+
+
+# ---------------- ⭐ My Team ----------------
+def page_myteam():
+    top = st.columns([3, 3], vertical_alignment="bottom")
+    top[0].markdown("## ⭐ My Team")
+    mine = my_teams()
+    if ss.get("mt_goto") in TEAMS:
+        ss["mt_pick"] = ss.pop("mt_goto")
+    if ss.get("mt_pick") not in TEAMS:
+        ss["mt_pick"] = ss.get("mt_team") if ss.get("mt_team") in TEAMS else (mine[0] if mine else TEAMS[0])
+    t = top[1].selectbox("Team", TEAMS, format_func=_label,
+                         key="mt_pick", label_visibility="collapsed")
+    ss["mt_team"] = t
+    sched = team_sched(t)
+    done = [g for g in sched if g["state"] == "FINAL"]
+    fut = [g for g in sched if g["state"] != "FINAL" and g["date"] >= local_today().isoformat()]
+    ch = TEAM_COLORS.get(t, "#1f77b4")
+    c2 = TEAM_COLORS2.get(t, "#8A8D8F")
+    try:
+        r = STN.loc[t]
+        rec = f"{r.w}-{r.l}-{r.otl} · {r.pts} pts"
+        sub = " · ".join(x for x in (rank_str(t), f"streak {r.streak}" if r.streak else "", f"last 10: {r.l10}" if r.l10 else "") if x)
+    except Exception:
+        r, rec, sub = None, "", ""
+    nxt = fut[0] if fut else None
+    nx_txt = ""
+    if nxt:
+        opp = nxt["away"] if nxt["home"] == t else nxt["home"]
+        nx_txt = (f"Next: {'vs' if nxt['home'] == t else '@'} {opp} · {pd.Timestamp(nxt['date']):%a %b %d}"
+                  + (f" · {local_time(nxt.get('start'))}" if local_time(nxt.get("start")) else ""))
+    st.markdown(f'<div class="mt-hero" style="--c1:{ch};--c2:{c2}"><img class="lg" src="{logo_url(t, True)}" alt="">'
+                f'<div><div class="n">{esc(NAMES.get(t, t))}</div><div class="s">{esc(rec)}</div><div class="s">{esc(sub)}</div>'
+                + (f'<div class="nx">{esc(nx_txt)}</div>' if nx_txt else "") + '</div></div>', unsafe_allow_html=True)
+    if nxt:
+        b1, b2 = st.columns(2)
+        if b1.button("📰 Preview the next game", key="mt_prev", width="stretch", type="primary"):
+            open_recap(nxt["id"], nxt["date"])
+        if b2.button("🎲 Simulate it", key="mt_sim", width="stretch"):
+            open_game(nxt["home"], nxt["away"], dict(id=nxt["id"], date=nxt["date"], start=nxt.get("start", ""), playoff=False))
+            st.switch_page(PAGE["game"])
+    prof = None
+    try:
+        prof = build_profile(t, ss["n_recent"])
+    except Exception:
+        pass
+    od = odds_now(t)
+    items = []
+    if r is not None and r.gp:
+        items += [("Points pace", f"{r.pts / r.gp * SEASON_GAMES:.0f}", f"over {SEASON_GAMES} games"),
+                  ("Goals for / game", f"{r.gf / r.gp:.2f}", f"{r.gf} total"),
+                  ("Goals against / game", f"{r.ga / r.gp:.2f}", f"{r.ga} total")]
+    if prof:
+        items += [("Power play (recent)", pct(prof["pp_pct"]), ""), ("Penalty kill (recent)", pct(prof["pk_pct"]), "")]
+    if od:
+        items.append(("Playoff odds", f"{od[0]:.0f}%", f"title {od[1]:.1f}% · {od[2][5:]}"))
+    if items:
+        kpis(items)
+    t_s, t_r, t_g, t_t = st.tabs(["📅 Schedule & results", "👥 Roster", "🥅 Goalies", "📈 Trends"])
+    with t_s:
+        rows = []
+        w = l = o = 0
+        for g in sched:
+            home = g["home"] == t
+            opp = g["away"] if home else g["home"]
+            if g["state"] == "FINAL":
+                gf, ga = (g["hs"], g["as_"]) if home else (g["as_"], g["hs"])
+                if gf > ga:
+                    w += 1
+                elif g["end"] != "REG":
+                    o += 1
+                else:
+                    l += 1
+                res_ = result_txt(g, t)
+                after = f"{w}-{l}-{o}"
+            else:
+                res_ = local_time(g.get("start")) or "–"
+                after = ""
+            rows.append({"id": g["id"], "Date": g["date"], "": "vs" if home else "@", "Opponent": opp,
+                         "Result": res_, "Record": after})
+        if rows:
+            df = pd.DataFrame(rows)
+            nxt_i = next((i for i, rr in enumerate(rows) if rr["Record"] == ""), len(rows))
+            st.caption(f"{len(done)} played · {len(sched) - len(done)} to go. Tap a game to open its preview or recap.")
+            ev = st.dataframe(df.drop(columns=["id"]), hide_index=True, width="stretch", height=420,
+                              on_select="rerun", selection_mode="single-row", key="mt_sched_tbl")
+            sel = ev.selection.rows if ev and ev.selection else []
+            pick_i = sel[0] if sel else None
+            if pick_i is not None:
+                gg = sched[pick_i]
+                lab = "📰 Read the recap" if gg["state"] == "FINAL" else "📰 Read the preview"
+                if st.button(f"{lab}: {gg['away']} @ {gg['home']}, {gg['date']}", key="mt_open_game", type="primary"):
+                    open_recap(gg["id"], gg["date"])
+            elif nxt_i < len(rows):
+                st.caption(f"Next up is game {nxt_i + 1} of {len(rows)}.")
+    with t_r:
+        sk, _ = team_players(t)
+        hot = hot_players(t)
+        if not sk:
+            st.info("No skater stats yet.")
+        else:
+            sk = sorted(sk, key=lambda p: (-(p["g"] + p["a"]), -p["g"]))
+            df = pd.DataFrame([{"Photo": p.get("headshot", ""), "#": p.get("num", ""), "Player": p["name"], "Pos": p["pos"],
+                                "GP": p["gp"], "G": p["g"], "A": p["a"], "PTS": p["g"] + p["a"],
+                                "P/GP": (p["g"] + p["a"]) / max(p["gp"], 1), "PPG": p["ppg"], "PIM": p["pim"],
+                                "Last 5": sum(hot.get(p["id"], [0, 0]))} for p in sk])
+            st.caption("Tap a player to open his page. Last 5 = points in the team's last five games.")
+            ev = st.dataframe(df, hide_index=True, width="stretch", height=520, on_select="rerun",
+                              selection_mode="single-row", key="mt_roster_tbl",
+                              column_config={"Photo": st.column_config.ImageColumn(width="small"),
+                                             "P/GP": st.column_config.NumberColumn(format="%.2f")})
+            sel = ev.selection.rows if ev and ev.selection else []
+            if sel:
+                p = sk[sel[0]]
+                if st.button(f"👤 Open {p['name']}'s page", key="mt_open_pl", type="primary"):
+                    open_player(p["id"])
+    with t_g:
+        _, gk = team_players(t)
+        if not gk:
+            st.info("No goalie stats yet.")
+        else:
+            gk = sorted(gk, key=lambda g: -g["gp"])
+            df = pd.DataFrame([{"Photo": g.get("headshot", ""), "#": g.get("num", ""), "Goalie": g["name"], "GP": g["gp"],
+                                "Starts": g["gs"], "W": g["w"], "Save %": g["svp"], "GAA": g["gaa"], "Saves": g["saves"]}
+                               for g in gk])
+            ev = st.dataframe(df, hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row",
+                              key="mt_gk_tbl", column_config={"Photo": st.column_config.ImageColumn(width="small"),
+                                                              "Save %": st.column_config.NumberColumn(format="%.3f"),
+                                                              "GAA": st.column_config.NumberColumn(format="%.2f")})
+            sel = ev.selection.rows if ev and ev.selection else []
+            if sel:
+                g = gk[sel[0]]
+                if st.button(f"👤 Open {g['name']}'s page", key="mt_open_gk", type="primary"):
+                    open_player(g["id"])
+            if prof:
+                gid, why = guess_goalie(prof, nxt["date"] if nxt else None)
+                gname = next((g["name"] for g in gk if g["id"] == gid), "")
+                if gname and nxt:
+                    st.caption(f"Likely starter next game: **{gname}** ({why}).")
+    with t_t:
+        if len(done) < 2:
+            st.info("Trends appear after a few games.")
+        else:
+            pts, gd, xs, cum = 0, [], [], []
+            for k, g in enumerate(done):
+                home = g["home"] == t
+                gf, ga = (g["hs"], g["as_"]) if home else (g["as_"], g["hs"])
+                pts += 2 if gf > ga else (1 if g["end"] != "REG" else 0)
+                cum.append(pts)
+                gd.append(gf - ga)
+                xs.append(k + 1)
+            conf = STN.loc[t, "conf"] if t in STN.index else ""
+            peers = STN[STN["conf"] == conf] if conf else STN
+            pace8 = None
+            if len(peers) >= 8:
+                eighth = peers.assign(pp=peers["pts"] / peers["gp"].clip(lower=1)).sort_values("pp", ascending=False).iloc[7]
+                pace8 = eighth.pts / max(eighth.gp, 1)
+            fig = go.Figure()
+            fig.add_trace(go.Bar(x=xs, y=gd, name="Goal difference", marker_color=["#00d26a" if v > 0 else "#ff5c7a" if v < 0 else "#8ea0c4" for v in gd],
+                                 yaxis="y2", opacity=.55))
+            fig.add_trace(go.Scatter(x=xs, y=cum, name=f"{t} points", mode="lines", line=dict(color=ch if ch.lower() not in ("#000000",) else "#4fc3ff", width=4)))
+            if pace8:
+                fig.add_trace(go.Scatter(x=xs, y=[pace8 * k for k in xs], name="Playoff pace (8th place)", mode="lines",
+                                         line=dict(color="#ffd84d", dash="dot", width=2)))
+            fig.update_layout(title="Points by game, with each game's goal difference", xaxis_title="Game",
+                              yaxis=dict(title="Points"), yaxis2=dict(overlaying="y", side="right", showgrid=False, title="Goal diff"),
+                              legend=dict(orientation="h", y=-0.25), margin=dict(t=40))
+            chart(fig, f"mt_pts_{t}", 380)
+            k_ = 10
+            if len(done) > k_:
+                gf_r = pd.Series([(g["hs"] if g["home"] == t else g["as_"]) for g in done]).rolling(k_).mean()
+                ga_r = pd.Series([(g["as_"] if g["home"] == t else g["hs"]) for g in done]).rolling(k_).mean()
+                fig = go.Figure([go.Scatter(x=xs, y=gf_r, name="Goals for", line=dict(color="#00d26a", width=3)),
+                                 go.Scatter(x=xs, y=ga_r, name="Goals against", line=dict(color="#ff5c7a", width=3))])
+                fig.update_layout(title=f"Goals per game, rolling {k_}-game average", legend=dict(orientation="h", y=-0.25),
+                                  margin=dict(t=40))
+                chart(fig, f"mt_roll_{t}", 300)
+            try:
+                h = load_store("odds_history")
+                h = h[h["team"] == t].sort_values("date")
+            except Exception:
+                h = pd.DataFrame()
+            if len(h) >= 2:
+                fig = go.Figure([go.Scatter(x=h["date"], y=h["playoffs"], name="Playoffs %", line=dict(color="#4fc3ff", width=3)),
+                                 go.Scatter(x=h["date"], y=h["champ"], name="Champion %", line=dict(color="#ffd84d", width=3))])
+                fig.update_layout(title="Playoff and title odds over time", legend=dict(orientation="h", y=-0.25), margin=dict(t=40))
+                chart(fig, f"mt_odds_{t}", 300)
+
+
+# ---------------- 👤 Player pages ----------------
+@st.cache_data(ttl=1800, show_spinner=False)
+def pl_index():
+    """{player id: (name, team, pos, is_goalie)} for every WHL player with stats."""
+    sk, gk = league_players()
+    out = {}
+    for t, lst in sk.items():
+        for p in lst:
+            out[str(p["id"])] = (p["name"], t, p["pos"], False)
+    for t, lst in gk.items():
+        for p in lst:
+            out[str(p["id"])] = (p["name"], t, "G", True)
+    return out
+
+
+def pl_log(pid, team):
+    """Game log with the opponent and home/away filled in from the schedule (oldest first)."""
+    rows = list(reversed(_player_log(pid)))
+    by_date = {g["date"]: g for g in team_sched(team)}
+    out = []
+    for r in rows:
+        d = str(r.get("date_played", ""))[:10]
+        g = by_date.get(d)
+        opp = home = None
+        if g:
+            home = g["home"] == team
+            opp = g["away"] if home else g["home"]
+        else:
+            m = re.findall(r"\b([A-Z]{2,4})\b", str(r.get("game", "")))
+            opp = next((c for c in m if c in TEAMS and c != team), None)
+            home = not str(r.get("game", "")).strip().startswith(("@", "at "))
+        out.append(dict(date=d, opp=opp, home=home, G=int(_num(r.get("goals"))), A=int(_num(r.get("assists"))),
+                        P=int(_num(r.get("points"), _num(r.get("goals")) + _num(r.get("assists")))),
+                        SV=_num(r.get("saves"), None) if r.get("saves") not in (None, "") else None,
+                        SA=_num(r.get("shots_against"), None) if r.get("shots_against") not in (None, "") else None,
+                        GA=_num(r.get("goals_against"), None) if r.get("goals_against") not in (None, "") else None,
+                        gid=g["id"] if g else None))
+    return out
+
+
+def page_player():
+    idx = pl_index()
+    if not idx:
+        st.markdown("## 👤 Player pages")
+        st.info("Player stats aren't available right now.")
+        return
+    ids = sorted(idx, key=lambda i: (idx[i][0].split(" ")[-1], idx[i][0]))
+    want = ss.pop("pl_goto", None) or ss.get("pl_pick") or ss.get("pl_pid")
+    if want not in idx:
+        mine = my_teams()
+        sk_m = team_players(mine[0])[0] if mine else []
+        want = str(max(sk_m, key=lambda p: p["g"] + p["a"])["id"]) if sk_m else ids[0]
+    top = st.columns([3, 3], vertical_alignment="bottom")
+    top[0].markdown("## 👤 Player pages")
+    if ss.get("pl_pick") != want:
+        ss["pl_pick"] = want
+    pid = top[1].selectbox("Find a player", ids, key="pl_pick", label_visibility="collapsed",
+                           format_func=lambda i: f"{idx[i][0]} ({idx[i][1]} · {idx[i][2]})", placeholder="Type a name")
+    ss["pl_pid"] = pid
+    name, team, pos, is_g = idx[pid]
+    sk, gk = team_players(team)
+    p = next((x for x in (gk if is_g else sk) if str(x["id"]) == pid), None)
+    if p is None:
+        st.info("No stats for this player yet.")
+        return
+    log = pl_log(pid, team)
+    ch, c2 = TEAM_COLORS.get(team, "#1f77b4"), TEAM_COLORS2.get(team, "#8A8D8F")
+    line = (f"{p['w']} W · {p['svp']:.3f} save % · {p['gaa']:.2f} GAA in {p['gp']} games".replace("0.", ".", 1) if is_g else
+            f"{p['g']} G · {p['a']} A · {p['g'] + p['a']} PTS in {p['gp']} games")
+    st.markdown(f'<div class="mt-hero" style="--c1:{ch};--c2:{c2}"><img class="hs" src="{_hs(p.get("headshot"), team)}" alt="">'
+                f'<div><div class="n">{"#" + esc(p["num"]) + " " if p.get("num") else ""}{esc(name)}</div>'
+                f'<div class="s">{esc(NAMES.get(team, team))} · {esc({"G": "Goalie", "D": "Defence", "C": "Centre", "L": "Left wing", "R": "Right wing"}.get(pos, pos))}</div>'
+                f'<div class="nx">{esc(line)}</div></div><img class="lg" src="{logo_url(team, True)}" alt="" style="margin-left:auto"></div>',
+                unsafe_allow_html=True)
+    if st.button(f"⭐ Open the {nick(team)} team page", key="pl_team"):
+        ss["mt_goto"] = team
+        st.switch_page(PAGE["myteam"])
+    sched = team_sched(team)
+    nxt = next((g for g in sched if g["state"] != "FINAL" and g["date"] >= local_today().isoformat()), None)
+    nopp = (nxt["away"] if nxt["home"] == team else nxt["home"]) if nxt else None
+    if is_g:
+        gl = [r for r in log if r["SA"] not in (None, 0)]
+        last5 = gl[-5:]
+        l5 = (sum(r["SV"] or 0 for r in last5) / max(sum(r["SA"] or 0 for r in last5), 1)) if last5 else None
+        kpis([("Games", str(p["gp"]), f"{p['gs']} starts"), ("Wins", str(p["w"]), ""),
+              ("Save %", f"{p['svp']:.3f}".lstrip("0"), "season"),
+              ("Last 5 starts", f"{l5:.3f}".lstrip("0") if l5 is not None else "–", "save %",
+               ("up" if l5 > p["svp"] else "down") if l5 is not None else ""),
+              ("GAA", f"{p['gaa']:.2f}", ""), ("Shutouts", str(sum(1 for r in gl if (r["GA"] or 0) == 0)), "")])
+        if gl:
+            x = [r["date"] for r in gl]
+            y = [(r["SV"] or 0) / max(r["SA"] or 1, 1) for r in gl]
+            fig = go.Figure(go.Bar(x=x, y=y, marker_color=["#00d26a" if v >= .92 else "#ffb020" if v >= .89 else "#ff5c7a" for v in y],
+                                   text=[f"{int(r['SV'] or 0)}/{int(r['SA'] or 0)}" for r in gl], hovertemplate="%{x}<br>%{y:.3f}<extra></extra>"))
+            fig.add_hline(y=.900, line_dash="dot", line_color="#8ea0c4", annotation_text=".900")
+            fig.update_layout(title="Save % game by game (saves / shots)", yaxis=dict(range=[.75, 1.0], tickformat=".3f"), margin=dict(t=40))
+            chart(fig, f"pl_sv_{pid}", 340)
+            st.dataframe(pd.DataFrame([{"Date": r["date"], "": "vs" if r["home"] else "@", "Opponent": r["opp"] or "",
+                                        "Saves": int(r["SV"] or 0), "Shots": int(r["SA"] or 0), "GA": int(r["GA"] or 0),
+                                        "Save %": (r["SV"] or 0) / max(r["SA"] or 1, 1)} for r in reversed(gl)]),
+                         hide_index=True, width="stretch", height=320,
+                         column_config={"Save %": st.column_config.NumberColumn(format="%.3f")})
+        else:
+            st.caption("No game log yet.")
+        return
+    gp = max(p["gp"], 1)
+    streak = drought = 0
+    for r in reversed(log):
+        if r["P"] > 0:
+            streak += 1
+        else:
+            break
+    for r in reversed(log):
+        if r["G"] == 0:
+            drought += 1
+        else:
+            break
+    last5 = log[-5:]
+    l5 = sum(r["P"] for r in last5) / max(len(last5), 1) if last5 else 0
+    shp = 100 * p["g"] / p["shots"] if p.get("shots") else None
+    kpis([("Points", str(p["g"] + p["a"]), f"{(p['g'] + p['a']) / gp:.2f} a game"),
+          ("Goals", str(p["g"]), f"{shp:.1f}% shooting" if shp else ""), ("Assists", str(p["a"]), ""),
+          ("Last 5 games", f"{sum(r['P'] for r in last5)} pts", f"{l5:.2f} a game",
+           "up" if l5 > (p["g"] + p["a"]) / gp + 0.15 else ("down" if l5 < (p["g"] + p["a"]) / gp - 0.15 else "")),
+          ("Point streak", f"{streak}" if streak else "–", "games in a row" if streak else
+           (f"{drought} games without a goal" if drought >= 5 else "")),
+          ("Power-play goals", str(p["ppg"]), f"{p['pim']} PIM")])
+    if log:
+        x = [r["date"] for r in log]
+        fig = go.Figure([go.Bar(x=x, y=[r["G"] for r in log], name="Goals", marker_color="#00d26a"),
+                         go.Bar(x=x, y=[r["A"] for r in log], name="Assists", marker_color="#4fc3ff")])
+        roll = pd.Series([r["P"] for r in log]).rolling(5, min_periods=1).mean()
+        fig.add_trace(go.Scatter(x=x, y=roll, name="5-game average", line=dict(color="#ffd84d", width=3)))
+        fig.add_hline(y=(p["g"] + p["a"]) / gp, line_dash="dot", line_color="#8ea0c4", annotation_text="season avg")
+        fig.update_layout(barmode="stack", title="Game log", legend=dict(orientation="h", y=-0.25), margin=dict(t=40))
+        chart(fig, f"pl_log_{pid}", 360)
+    c1, c2_ = st.columns(2)
+    with c1:
+        st.markdown('<div class="sec-h">Splits</div>', unsafe_allow_html=True)
+        rows = []
+        for lab, sub in (("Home", [r for r in log if r["home"]]), ("Road", [r for r in log if r["home"] is False]),
+                         ("Last 10", log[-10:]), ("Season", log)):
+            if sub:
+                rows.append({"": lab, "GP": len(sub), "G": sum(r["G"] for r in sub), "A": sum(r["A"] for r in sub),
+                             "PTS": sum(r["P"] for r in sub), "P/GP": sum(r["P"] for r in sub) / len(sub)})
+        if rows:
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                         column_config={"P/GP": st.column_config.NumberColumn(format="%.2f")})
+    with c2_:
+        st.markdown(f'<div class="sec-h">Against {esc(nopp) if nopp else "the next opponent"}</div>', unsafe_allow_html=True)
+        if nopp:
+            vs = [r for r in log if r["opp"] == nopp]
+            if vs:
+                st.markdown(f"**{len(vs)} games, {sum(r['G'] for r in vs)} G, {sum(r['A'] for r in vs)} A** this season against the "
+                            f"{nick(nopp)}.  \n" + " · ".join(f"{r['date'][5:]}: {r['G']}G {r['A']}A" for r in vs))
+            else:
+                st.caption(f"Hasn't faced the {nick(nopp)} yet this season.")
+            st.caption(f"Next game: {'vs' if nxt['home'] == team else '@'} {nopp}, {pd.Timestamp(nxt['date']):%a %b %d}.")
+        else:
+            st.caption("No upcoming game.")
+    st.markdown('<div class="sec-h">How the model has done on him</div>', unsafe_allow_html=True)
+    try:
+        pt = load_store("players")
+        mine = pt[pt["player_id"].astype(str).str.replace(r"\.0$", "", regex=True) == pid]
+        mine = mine[mine["act_g"].notna() & mine["p_goal"].notna()]
+    except Exception:
+        mine = pd.DataFrame()
+    if not len(mine):
+        st.caption("No graded predictions for him yet (the daily robot saves player predictions for every game).")
+    else:
+        exp_g = float(mine["p_goal"].sum())
+        act = int((pd.to_numeric(mine["act_g"], errors="coerce") > 0).sum())
+        kpis([("Games predicted", str(len(mine)), ""), ("Expected games with a goal", f"{exp_g:.1f}", "from the model"),
+              ("Actual games with a goal", str(act), "better than expected" if act > exp_g + 1 else
+               ("worse than expected" if act < exp_g - 1 else "about as expected"))])
+        st.dataframe(pd.DataFrame({"Date": mine["date"], "Goal chance": 100 * mine["p_goal"].astype(float),
+                                   "Proj pts": mine["proj_pts"], "Goals": mine["act_g"], "Assists": mine["act_a"]}).sort_values("Date", ascending=False).head(12),
+                     hide_index=True, width="stretch",
+                     column_config={"Goal chance": st.column_config.ProgressColumn(format="%.0f%%", min_value=0, max_value=100),
+                                    "Proj pts": st.column_config.NumberColumn(format="%.2f")})
+
+
+# ---------------- 🏆 Playoff picture ----------------
+def po_table():
+    """Per-conference standings with seeds, games left, magic numbers and status."""
+    left = Counter()
+    try:
+        for g in season_schedule(season_id()):
+            if g["state"] != "FINAL":
+                left[g["home"]] += 1
+                left[g["away"]] += 1
+    except Exception:
+        pass
+    out = {}
+    for conf, divs in CONF_DIVS.items():
+        df = STN[STN["div"].isin(divs)].copy()
+        if df.empty:
+            continue
+        df["left"] = [left.get(t, max(SEASON_GAMES - int(df.loc[t, "gp"]), 0)) for t in df.index]
+        df["max_pts"] = df["pts"] + 2 * df["left"]
+        df["ptsp"] = df["pts"] / (2 * df["gp"].clip(lower=1))
+        order = df.sort_values(["pts", "gp", "rw"], ascending=[False, True, False]).index.tolist()
+        winners = []
+        for d in divs:
+            dd = [t for t in order if df.loc[t, "div"] == d]
+            if dd:
+                winners.append(dd[0])
+        winners.sort(key=lambda t: order.index(t))
+        seeds = (winners + [t for t in order if t not in winners])
+        df = df.loc[seeds]
+        df["seed"] = range(1, len(df) + 1)
+        inside, outside = seeds[:8], seeds[8:]
+        best_out_max = max([df.loc[t, "max_pts"] for t in outside], default=-1)
+        eighth_pts = df.loc[inside[-1], "pts"] if len(inside) == 8 else 0
+        ninth_pts = df.loc[outside[0], "pts"] if outside else 0
+        status, magic, gap = [], [], []
+        for t in seeds:
+            rr = df.loc[t]
+            if t in inside:
+                m = int(best_out_max - rr.pts + 1)
+                magic.append(max(m, 0))
+                status.append("Clinched" if m <= 0 else ("In" if rr.pts - ninth_pts >= 4 else "Bubble"))
+                gap.append(f"+{int(rr.pts - ninth_pts)} on 9th")
+            else:
+                magic.append(np.nan)
+                status.append("Eliminated" if rr.max_pts < eighth_pts else ("Bubble" if eighth_pts - rr.pts <= 4 else "Out"))
+                gap.append(f"{int(rr.pts - eighth_pts)} back of 8th")
+        df["status"], df["magic"], df["gap"] = status, magic, gap
+        out[conf] = df
+    return out
+
+
+def page_playoffs():
+    top = st.columns([3, 2], vertical_alignment="bottom")
+    top[0].markdown("## 🏆 Playoff picture")
+    with top[1]:
+        settings_popover()
+    st.caption("Eight teams from each conference make it: the two division winners get seeds 1 and 2, then the rest by "
+               "points. **Magic number** = points needed (from your team's wins or a chaser's losses) to clinch a spot.")
+    tbls = po_table()
+    if not tbls:
+        st.info("Standings aren't available right now.")
+        return
+    try:
+        hist = load_store("odds_history")
+        snap_date = hist["date"].max() if len(hist) else None
+        snap = hist[hist["date"] == snap_date].set_index("team") if snap_date else pd.DataFrame()
+    except Exception:
+        snap, snap_date = pd.DataFrame(), None
+    c_up = st.columns([3, 1], vertical_alignment="center")
+    c_up[0].caption(f"Playoff odds from the simulation saved {snap_date}." if snap_date else
+                    "Playoff odds appear after the first season simulation (the daily robot saves one every morning).")
+    if c_up[1].button("🔄 Update odds", key="po_upd", width="stretch"):
+        ss["po_run"] = True
+    if ss.get("po_run"):
+        if league_ready("league_btn_po"):
+            with st.spinner("Simulating 2,000 seasons…"):
+                sres = season_sim(ss["n_recent"], 2000)
+            try:
+                save_title_odds(sres["table"])
+            except Exception:
+                pass
+            snap = sres["table"].set_index("Team").rename(columns={"Playoffs %": "playoffs", "Cup %": "champ"})
+            snap_date = local_today().isoformat()
+            ss["po_run"] = False
+    mine = my_teams()
+    tabs = st.tabs([f"{c} Conference" for c in tbls])
+    for tab, (conf, df) in zip(tabs, tbls.items()):
+        with tab:
+            tag = {"Clinched": ("c", "✔ Clinched"), "In": ("i", "In"), "Bubble": ("b", "Bubble"), "Out": ("o", "Out"),
+                   "Eliminated": ("o", "✖ Eliminated")}
+            view = pd.DataFrame({
+                "Seed": df["seed"], "Team": [("⭐ " if t in mine else "") + t for t in df.index], "Div": df["div"],
+                "GP": df["gp"], "PTS": df["pts"], "Pts %": df["ptsp"], "Left": df["left"], "Max": df["max_pts"],
+                "Gap": df["gap"], "Magic #": df["magic"], "Status": [tag[s][1] for s in df["status"]],
+                "Playoffs %": [float(snap.loc[t, "playoffs"]) if len(snap) and t in snap.index else None for t in df.index]})
+            st.dataframe(view, hide_index=True, width="stretch", height=min(40 + 35 * len(view), 520),
+                         column_config={"Pts %": st.column_config.NumberColumn(format="%.3f"),
+                                        "Magic #": st.column_config.NumberColumn(format="%d"),
+                                        "Playoffs %": st.column_config.ProgressColumn(format="%.0f%%", min_value=0, max_value=100)})
+            seeds = list(df.index)
+            if len(seeds) >= 8:
+                st.markdown('<div class="sec-h">If the playoffs started today</div>', unsafe_allow_html=True)
+                cols = st.columns(2)
+                for k in range(4):
+                    a_, b_ = seeds[k], seeds[7 - k]
+                    w = {a_: 0, b_: 0}
+                    for m in meetings(a_, b_):
+                        if m["season"] == "This season" and m["state"] == "FINAL":
+                            w[m["home"] if m["hs"] > m["as_"] else m["away"]] += 1
+                    cols[k % 2].markdown(
+                        f'<div class="po-m"><span class="sd">{k + 1}</span><img src="{logo_url(a_, LOGO_DARK)}"><span class="t">{a_}</span>'
+                        f'<span class="v">vs · season {w[a_]}-{w[b_]}</span><span class="t">{b_}</span>'
+                        f'<img src="{logo_url(b_, LOGO_DARK)}"><span class="sd">{8 - k}</span></div>', unsafe_allow_html=True)
+            # race to 8th chart
+            order = list(df.index)
+            fig = go.Figure()
+            fig.add_trace(go.Bar(x=order, y=df["pts"], name="Points now", marker_color=[TEAM_COLORS.get(t, "#888") for t in order]))
+            fig.add_trace(go.Bar(x=order, y=2 * df["left"], name="Points still possible", marker_color="rgba(142,160,196,.25)"))
+            if len(order) >= 8:
+                fig.add_hline(y=float(df.loc[order[7], "pts"]), line_dash="dot", line_color="#ffd84d", annotation_text="8th place now")
+            fig.update_layout(barmode="stack", title="The race: points now and points still possible", margin=dict(t=40),
+                              legend=dict(orientation="h", y=-0.2))
+            chart(fig, f"po_race_{conf}", 360)
+            for t in [x for x in mine if x in df.index]:
+                rr = df.loc[t]
+                if rr.status == "Clinched":
+                    msg = f"⭐ The {nick(t)} have clinched a playoff spot."
+                elif rr.magic is not None and rr.magic == rr.magic:
+                    msg = (f"⭐ The {nick(t)} are seeded {ordinal(int(rr.seed))} · magic number **{int(rr.magic)}** with "
+                           f"{int(rr.left)} games left.")
+                else:
+                    msg = f"⭐ The {nick(t)} are {rr.gap} with {int(rr.left)} games left."
+                st.markdown(msg)
+
+
+# ---------------- 🧭 Strength of schedule ----------------
+@st.cache_data(ttl=1800, show_spinner=False)
+def sos_table(today_str):
+    rating = team_rating()
+    try:
+        sched = season_schedule(season_id())
+    except Exception:
+        sched = []
+    rows, detail = [], {}
+    for t in TEAMS:
+        games = [g for g in sched if t in (g["home"], g["away"])]
+        done = [g for g in games if g["state"] == "FINAL"]
+        rem = [g for g in games if g["state"] != "FINAL"]
+        opp = lambda g: g["away"] if g["home"] == t else g["home"]
+        venue = done[-1]["home"] if done else t
+        km, b2b, three, prev_d, prev2 = 0.0, 0, 0, None, None
+        det = []
+        for g in rem:
+            d = dt.date.fromisoformat(g["date"])
+            hop = arena_km(venue, g["home"])
+            km += hop
+            venue = g["home"]
+            is_b2b = prev_d is not None and (d - prev_d).days == 1
+            b2b += is_b2b
+            if is_b2b and prev2 is not None and (d - prev2).days == 2:
+                three += 1
+            prev2, prev_d = prev_d, d
+            o = opp(g)
+            diff = rating.get(o, .5) + (0.02 if g["home"] != t else -0.02)
+            det.append(dict(Date=g["date"], H_A="vs" if g["home"] == t else "@", Opponent=o, Strength=rating.get(o, .5),
+                            Difficulty=diff, km=round(hop), b2b="😴" if is_b2b else ""))
+        sos_r = float(np.mean([rating.get(opp(g), .5) for g in rem])) if rem else None
+        sos_p = float(np.mean([rating.get(opp(g), .5) for g in done])) if done else None
+        rows.append(dict(Team=t, Left=len(rem), Home=sum(1 for g in rem if g["home"] == t), Road=sum(1 for g in rem if g["home"] != t),
+                         Remaining=sos_r, Played=sos_p, km=round(km), B2B=b2b, Three=three, Rating=rating.get(t, .5)))
+        detail[t] = det
+    df = pd.DataFrame(rows)
+    if df["Remaining"].notna().any():
+        df["Rank"] = df["Remaining"].rank(ascending=False, method="min")
+    return df, detail
+
+
+def page_sos():
+    top = st.columns([3, 3], vertical_alignment="bottom")
+    top[0].markdown("## 🧭 Strength of schedule")
+    mine = my_teams()
+    df, detail = sos_table(local_today().isoformat())
+    if df.empty or df["Remaining"].isna().all():
+        st.info("No games left to rate.")
+        return
+    st.caption("Opponent strength blends points % and share of goals (0.500 = an average team). Road km counts the bus "
+               "rides from rink to rink in schedule order.")
+    view = df.sort_values("Remaining", ascending=False).copy()
+    view.insert(0, "Hardest", range(1, len(view) + 1))
+    view["Team"] = [("⭐ " if t in mine else "") + t for t in view["Team"]]
+    st.dataframe(view.rename(columns={"Remaining": "Opp strength left", "Played": "Opp strength so far", "km": "Road km left",
+                                      "B2B": "Back-to-backs", "Three": "3-in-3s", "Rating": "Own strength"}).drop(columns=["Rank"], errors="ignore"),
+                 hide_index=True, width="stretch", height=430,
+                 column_config={"Opp strength left": st.column_config.ProgressColumn(format="%.3f", min_value=0.35, max_value=0.65),
+                                "Opp strength so far": st.column_config.NumberColumn(format="%.3f"),
+                                "Own strength": st.column_config.NumberColumn(format="%.3f"),
+                                "Road km left": st.column_config.NumberColumn(format="%d")})
+    d2 = df.dropna(subset=["Remaining"])
+    fig = go.Figure(go.Scatter(x=d2["Remaining"], y=d2["Rating"], mode="markers+text", text=d2["Team"], textposition="top center",
+                               marker=dict(size=10 + d2["km"] / d2["km"].max() * 22 if d2["km"].max() else 14,
+                                           color=[TEAM_COLORS.get(t, "#888") for t in d2["Team"]], line=dict(color="#fff", width=1)),
+                               hovertemplate="%{text}<br>Opponents left %{x:.3f}<br>Own strength %{y:.3f}<extra></extra>"))
+    fig.add_vline(x=float(d2["Remaining"].mean()), line_dash="dot", line_color="#8ea0c4")
+    fig.add_hline(y=0.5, line_dash="dot", line_color="#8ea0c4")
+    fig.update_layout(title="Own strength vs. how hard the rest of the schedule is (bubble size = road km left)",
+                      xaxis_title="Opponent strength left →  harder", yaxis_title="Team strength", margin=dict(t=40))
+    chart(fig, "sos_scatter", 440)
+    st.markdown('<div class="sec-h">Game by game</div>', unsafe_allow_html=True)
+    t0 = mine[0] if mine else TEAMS[0]
+    t = st.selectbox("Team", TEAMS, index=TEAMS.index(t0), format_func=_label, key="sos_team")
+    det = pd.DataFrame(detail.get(t, []))
+    if det.empty:
+        st.caption("No games left.")
+        return
+    rr = df[df["Team"] == t].iloc[0]
+    kpis([("Games left", str(int(rr.Left)), f"{int(rr.Home)} home · {int(rr.Road)} road"),
+          ("Opponent strength", f"{rr.Remaining:.3f}".lstrip("0"), f"#{int(rr.Rank)} hardest" if rr.get("Rank") == rr.get("Rank") else ""),
+          ("Road km left", f"{int(rr.km):,}", ""), ("Back-to-backs", str(int(rr.B2B)), f"{int(rr.Three)} three-in-threes")])
+    det["Month"] = pd.to_datetime(det["Date"]).dt.strftime("%Y-%m")
+    mon = det.groupby("Month").agg(Games=("Date", "count"), Difficulty=("Difficulty", "mean")).reset_index()
+    fig = go.Figure(go.Bar(x=[pd.Timestamp(m + "-01").strftime("%b") for m in mon["Month"]], y=mon["Difficulty"],
+                           text=[f"{n} games" for n in mon["Games"]], textposition="outside",
+                           marker_color=["#ff5c7a" if v > .53 else "#ffb020" if v > .49 else "#00d26a" for v in mon["Difficulty"]]))
+    fig.add_hline(y=0.5, line_dash="dot", line_color="#8ea0c4")
+    fig.update_layout(title=f"{nick(t)}: how tough each month is", yaxis=dict(range=[0.35, 0.68], title="Avg difficulty"), margin=dict(t=40))
+    chart(fig, f"sos_month_{t}", 300)
+    st.dataframe(det.drop(columns=["Month"]).rename(columns={"H_A": "", "km": "Bus km", "b2b": "B2B"}), hide_index=True,
+                 width="stretch", height=380,
+                 column_config={"Strength": st.column_config.NumberColumn(format="%.3f"),
+                                "Difficulty": st.column_config.ProgressColumn(format="%.3f", min_value=0.35, max_value=0.65)})
+
+
+# ==========================================================================
 # Daily auto-save (run by the GitHub robot: WHL_AUTOSAVE=1 python whl_app.py)
 # ==========================================================================
 def autosave():
@@ -8742,18 +9414,24 @@ if os.environ.get("WHL_AUTOSAVE"):
 # ==========================================================================
 # Navigation (top bar on computers, menu on phones)
 # ==========================================================================
-_pages = [st.Page(page_today, title="Games", icon="📅", url_path="games", default=True),
-          st.Page(page_game, title="Game Center", icon="🏒", url_path="game"),
-          st.Page(page_pickem, title="Beat the Bot", icon="🎮", url_path="pickem"),
-          st.Page(page_recaps, title="Previews & Recaps", icon="📰", url_path="recaps"),
-          st.Page(page_players, title="Players", icon="⛸️", url_path="players"),
-          st.Page(page_bets, title="My Bets", icon="💰", url_path="bets"),
-          st.Page(page_tracker, title="Tracker", icon="📈", url_path="tracker"),
-          st.Page(page_races, title="Races", icon="🏁", url_path="races"),
-          st.Page(page_season, title="Season", icon="🏆", url_path="season"),
-          st.Page(page_rivalry, title="Rivalries", icon="⚔️", url_path="rivalry"),
-          st.Page(page_teams, title="Teams", icon="📊", url_path="teams")]
-PAGE = {p.url_path: p for p in _pages}
+_pages = {
+    "Today": [st.Page(page_today, title="Games", icon="📅", url_path="games", default=True),
+              st.Page(page_recaps, title="Previews & Recaps", icon="📰", url_path="recaps"),
+              st.Page(page_game, title="Game Center", icon="🏒", url_path="game")],
+    "Teams": [st.Page(page_myteam, title="My Team", icon="⭐", url_path="myteam"),
+              st.Page(page_teams, title="Teams", icon="📊", url_path="teams"),
+              st.Page(page_rivalry, title="Rivalries", icon="⚔️", url_path="rivalry"),
+              st.Page(page_sos, title="Strength of schedule", icon="🧭", url_path="sos")],
+    "Players": [st.Page(page_player, title="Player pages", icon="👤", url_path="player"),
+                st.Page(page_players, title="Player props", icon="⛸️", url_path="players")],
+    "Season": [st.Page(page_playoffs, title="Playoff picture", icon="🏆", url_path="playoffs"),
+               st.Page(page_season, title="Season simulator", icon="🔮", url_path="season"),
+               st.Page(page_races, title="Races", icon="🏁", url_path="races")],
+    "Play": [st.Page(page_pickem, title="Beat the Bot", icon="🎮", url_path="pickem"),
+             st.Page(page_bets, title="My Bets", icon="💰", url_path="bets")],
+    "Model": [st.Page(page_tracker, title="Tracker", icon="📈", url_path="tracker")],
+}
+PAGE = {p.url_path: p for grp in _pages.values() for p in grp}
 _nav = st.navigation(_pages, position="top")
 _nav.run()
 st.caption("Official statistics provided by the Western Hockey League (HockeyTech) · "
